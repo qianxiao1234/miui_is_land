@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="island_app_name">灵动岛</string>
+    <string name="island_channel">灵动岛服务</string>
+    <string name="island_running">灵动岛运行中</string>
+    <string name="island_playing">正在播放</string>
+    <string name="island_charging">充电中</string>
+    <string name="island_charging_sub" />
+    <string name="island_open_failed">无法打开正在播放的应用</string>
+    <string name="island_sms_code">验证码</string>
+    <string name="island_sms_short">短信</string>
+    <string name="island_sms_copy">复制验证码</string>
+    <string name="island_sms_from">短信验证码 · %1$s</string>
+    <string name="island_sms_fill">填充</string>
+    <string name="island_sms_fill_unavailable">请先点选可编辑的输入框，也可使用复制按钮</string>
+    <string name="module_name">MIUI is Land (米岛)</string>
+    <string name="module_description">米岛 - MIUI 多灵动岛共存 (API 102)</string>
+
+    <!-- Settings page -->
+    <string name="island_settings_title">灵动岛</string>
+    <string name="island_settings_category">灵动岛</string>
+    <string name="island_enable_title">开启灵动岛</string>
+    <string name="island_enable_summary">在屏幕前置摄像头区域显示动态交互胶囊</string>
+    <string name="island_charge_title">充电提示</string>
+    <string name="island_charge_summary">接入电源或快充时在灵动岛展示电量与状态</string>
+    <string name="island_media_title">音乐与媒体播放</string>
+    <string name="island_media_summary">在灵动岛显示正在播放的媒体封面与快捷控制</string>
+    <string name="island_lyrics_title">灵动岛歌词</string>
+    <string name="island_lyrics_summary">动态宽度、双语翻译、封面取色、字号与时间偏移设置</string>
+    <string name="island_sms_title">短信验证码上岛</string>
+    <string name="island_sms_summary">自动提取短信验证码，支持一键复制或自动填充</string>
+    <string name="island_notify_title">消息通知上岛</string>
+    <string name="island_notify_summary">将选定应用的新消息以灵动岛横幅胶囊弹出展示</string>
+    <string name="island_pick_apps_title">选择灵动岛推送应用</string>
+    <string name="island_pick_apps_summary">仅勾选的用户软件会通过灵动岛推送消息</string>
+    <string name="island_calib_title">灵动岛位置与尺寸校准</string>
+    <string name="island_calib_summary">微调胶囊与前置摄像头挖孔的对齐参数</string>
+    <string name="island_wip">开发中</string>
+    <string name="island_back">返回</string>
+    <string name="island_calib_hint">校准参数（屏幕坐标 px）：</string>
+    <string name="island_calib_x">中心 X</string>
+    <string name="island_calib_y">中心 Y</string>
+    <string name="island_calib_r">圈半径</string>
+    <string name="island_calib_apply">应用</string>
+    <string name="island_calib_applied">已保存</string>
+</resources>

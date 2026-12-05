@@ -1,0 +1,21 @@
+# Gradle
+.gradle/
+build/
+app/build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# Build outputs & logs
+*.apk
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
