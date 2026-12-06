@@ -35,4 +35,4 @@ gradle assembleDebug
 
 ## 感谢名单
 
-（待补充）
+- [@miaoyu114514-coder](https://github.com/miaoyu114514-coder) —— 所参考的灵动岛源码作者
