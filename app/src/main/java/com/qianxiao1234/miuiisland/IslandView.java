@@ -303,6 +303,10 @@ public class IslandView {
     /** 展开态小白条下拉跟手动画（MIUI 小窗式）。 */
     private ValueAnimator mHandleAnim;
     private boolean mHandleDragging;
+    // ===== 澎湃 3 下拉进播放器：跟手缩放 + 速度提交 =====
+    private android.view.VelocityTracker mHyperVt;
+    private boolean mHyperDrag;
+    private float mHyperDownRawY, mHyperProgress, mHyperMaxPull;
     private float mHandleDownY;
     /** 手指按下的物理屏幕 Y（卡片 scale 后 event.getY 是内容坐标，会被压缩，必须用 rawY）。 */
     private float mHandleDownRawY;
@@ -911,6 +915,17 @@ public class IslandView {
             @Override
             public boolean dispatchTouchEvent(MotionEvent event) {
                 final int action = event.getActionMasked();
+                // ===== 澎湃 3 下拉进播放器（新模型）：展开媒体卡时生效 =====
+                if (action == MotionEvent.ACTION_DOWN) {
+                    hyperDragBegin(event);
+                } else if (action == MotionEvent.ACTION_MOVE && hyperDragMove(event)) {
+                    cancelChildren(event);
+                    return true;
+                } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+                        && mHyperDrag) {
+                    hyperDragEnd(event, action == MotionEvent.ACTION_CANCEL);
+                    return true;
+                }
                 if (action == MotionEvent.ACTION_DOWN) {
                     mDownX = event.getX();
                     mDownY = event.getY();
@@ -926,7 +941,7 @@ public class IslandView {
                     // 小白条下拉：仅向下，进入跟手拖拽（MIUI 小窗式）。
                     // 判定与进度一律用 rawDy（物理位移）；卡片 scale 后 event.getY
                     // 是内容坐标会被反矩阵压缩，用它算会导致底边追不上手指。
-                    if (mHandleDownY >= 0f && mExpanded && !mAnimating && !mLaunching
+                    if (false && mHandleDownY >= 0f && mExpanded && !mAnimating && !mLaunching
                             && rawDy > HANDLE_DRAG_START_DP * mDensity
                             && rawDy > Math.abs(dx) * 1.2f) {
                         if (!mHandleDragging) prepareHandleWindow();
@@ -2218,6 +2233,94 @@ public class IslandView {
             relayoutCurrentY();
         });
         mAnimY.start();
+    }
+
+    // ================= 澎湃 3 下拉进播放器 =================
+
+    /** 开始记录：决定最大位移（屏幕 45%），重置进度。 */
+    private void hyperDragBegin(MotionEvent e) {
+        if (mCard == null) return;
+        final android.util.DisplayMetrics dm = mContext.getResources().getDisplayMetrics();
+        mHyperMaxPull = Math.max(dp(80), dm.heightPixels * 0.45f);
+        mHyperDownRawY = e.getRawY();
+        mHyperProgress = 0f;
+        if (mHyperVt == null) mHyperVt = android.view.VelocityTracker.obtain();
+        else mHyperVt.clear();
+        mHyperVt.addMovement(e);
+    }
+
+    /** 跟手更新；返回 true 表示已进入下拉手势并消费事件。 */
+    private boolean hyperDragMove(MotionEvent e) {
+        if (mHyperVt != null) mHyperVt.addMovement(e);
+        if (mCard == null || !mExpanded || mAnimating || mLaunching || mMode != 1) return false;
+        if (mSeek != null && mSeek.isDragging()) return false;
+        final float dy = e.getRawY() - mHyperDownRawY;
+        final float dx = Math.abs(e.getRawX() - (mCard.getLeft() + mCard.getWidth() / 2f));
+        if (!mHyperDrag) {
+            if (dy < dp(8)) return false;                // 起手容差
+            if (dx > dp(120) && Math.abs(dy) < dp(24)) return false;  // 明显横向
+            mHyperDrag = true;
+            mHandler.removeCallbacks(mAutoCollapse);
+        }
+        hyperApply(Math.min(1f, dy / mHyperMaxPull), dy);
+        return true;
+    }
+
+    /** 松手：超过 28% 或速度 > 500dp/s 提交，否则回弹。 */
+    private void hyperDragEnd(MotionEvent e, boolean cancel) {
+        if (mHyperVt != null) mHyperVt.addMovement(e);
+        final float v = mHyperVt == null ? 0f : mHyperVt.getYVelocity();
+        mHyperDrag = false;
+        final boolean commit = !cancel && (mHyperProgress > 0.28f || v > dp(500));
+        final float from = mHyperProgress;
+        final float to = commit ? 1f : 0f;
+        final long dur = commit ? 200 : 260;
+        hyperAnimateTo(from, to, dur, commit);
+    }
+
+    /** 应用变换：卡片下移 + 等比缩小 + 内容渐隐（收起态几何不受影响）。 */
+    private void hyperApply(float p, float dy) {
+        mHyperProgress = Math.max(0f, Math.min(1f, p));
+        if (mCard == null) return;
+        final float move = dy < 0 ? 0f : dy * 0.75f;
+        mCard.setTranslationY(move);
+        final float scale = 1f - 0.28f * mHyperProgress;
+        mCard.setScaleX(scale);
+        mCard.setScaleY(scale);
+        final float alpha = 1f - 0.85f * mHyperProgress;
+        if (mBody != null) mBody.setAlpha(alpha);
+        if (mHeader != null) mHeader.setAlpha(alpha);
+    }
+
+    private void hyperAnimateTo(float from, float to, long dur, boolean commit) {
+        final android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(from, to);
+        a.setDuration(dur);
+        a.setInterpolator(commit ? new AccelerateInterpolator()
+                                 : new OvershootInterpolator(0.9f));
+        final float down = mHyperDownRawY;
+        a.addUpdateListener(anim -> {
+            final float p = (float) anim.getAnimatedValue();
+            hyperApply(p, Math.round((mContext.getResources().getDisplayMetrics().heightPixels * 0f) + p * mHyperMaxPull));
+        });
+        a.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator animation) {
+                if (mCard != null) {
+                    mCard.setTranslationY(0f);
+                    mCard.setScaleX(1f);
+                    mCard.setScaleY(1f);
+                }
+                if (mBody != null) mBody.setAlpha(1f);
+                if (mHeader != null) mHeader.setAlpha(1f);
+                if (commit) {
+                    openMediaApp();
+                    hide();
+                } else if (mShown && mExpanded) {
+                    scheduleAutoCollapse();
+                }
+                if (mHyperVt != null) { mHyperVt.recycle(); mHyperVt = null; }
+            }
+        });
+        a.start();
     }
 
     /** 触摸点是否落在展开卡片底部小白条的手势热区（坐标相对 mCard）。 */
