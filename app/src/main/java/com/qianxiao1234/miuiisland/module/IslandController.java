@@ -282,8 +282,17 @@ public final class IslandController {
                     : host.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             if (i == null) return;
             int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-            charging = (status == BatteryManager.BATTERY_STATUS_CHARGING
+            final int newCharging = (status == BatteryManager.BATTERY_STATUS_CHARGING
                     || status == BatteryManager.BATTERY_STATUS_FULL) ? 1 : 0;
+            // 只在「未充电 → 充电」的边沿（真正插电）安排一次充电岛展示。
+            // 之后 refresh 轮询看到「还在充电」不再重新弹出——媒体退出/返回桌面
+            // 回落充电分支时也不该再弹。
+            if (newCharging == 1 && charging != 1) {
+                chargeExpired = false;
+                chargeShowUntilMs = android.os.SystemClock.elapsedRealtime()
+                        + SHOW_MS_DEFAULT;
+            }
+            charging = newCharging;
             batteryPct = Math.round(i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100f
                     / Math.max(1, i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)));
             fastCharging = readMiuiFastCharge();
@@ -572,6 +581,15 @@ public final class IslandController {
             final MediaController candidate = findPlaying();
             playing = candidate;
 
+            // 打开播放器后 App 进前台：此刻不该显示任何岛（媒体自己有界面），
+            // 也不能回落到充电分支让早已过期的充电岛复活。用当前或上次媒体包名判断。
+            final String fgCheckPkg = candidate != null ? candidate.getPackageName() : mediaPkg;
+            if (fgCheckPkg != null && isMediaAppForeground(fgCheckPkg)) {
+                view.hideAnimated();
+                mediaGoneSinceMs = 0;
+                return;
+            }
+
             // 2) 采集媒体数据到快照
             mediaActive = false;
             if (candidate == null) {
@@ -629,27 +647,21 @@ public final class IslandController {
             if (mediaActive || smsActive) {
                 applyIslands();
             } else if (charging == 1 && getSwitch("aura_island_charge") != 0) {
-                // 充电：到时间收起动画（限时类型），无其它岛时独占显示
-                if (chargeShowUntilMs == 0) {
-                    chargeExpired = false;
-                    chargeShowUntilMs = now + SHOW_MS_DEFAULT;
-                }
-                if (!chargeExpired) {
+                // 充电岛=「开始充电」事件提示：只在插电边沿安排的窗口内展示一次，
+                // 到时收起。refresh 轮询绝不重新造窗口——否则媒体退出/回桌面会误弹。
+                if (!chargeExpired && chargeShowUntilMs > 0) {
                     if (now <= chargeShowUntilMs) {
                         view.showCharging(batteryPct, fastCharging);
                     } else {
                         chargeExpired = true;
+                        chargeShowUntilMs = 0;
                         view.hideAnimated();
                     }
                 } else {
-                    // 本轮充电已展示过并收起：媒体关闭后回落到这里，保持收起，
-                    // 不能再把 chargeShowUntilMs 当首次显示重新弹出来。
                     view.hideAnimated();
                 }
             } else {
                 pausedSinceMs = 0;
-                chargeShowUntilMs = 0;
-                chargeExpired = false;
                 view.hideAnimated();
             }
         } catch (Throwable t) {

@@ -7,8 +7,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -46,6 +48,11 @@ public class IslandView {
     /** 展开卡片全局圆角（dp）：卡片背板与歌曲封面共用同一值，改这里即可全局生效。 */
     private static final int EXPANDED_CORNER_DP = 20;
     private static final float SWIPE_UP_THRESHOLD_DP = 35f;
+    /** 小白条下拉：启动拖拽的最小距离 / 松手提交到打开 App 的距离（dp）。 */
+    private static final float HANDLE_DRAG_START_DP = 10f;
+    private static final float HANDLE_DRAG_COMMIT_DP = 56f;
+    /** 小白条触摸热区高度（dp）：小白条本身仅 3dp，需扩展热区便于抓握。 */
+    private static final float HANDLE_HOT_ZONE_DP = 26f;
     /** 展开卡片统一自动收起时间（ms）：未单独声明的岛类型共用此默认值。 */
     private static final long EXPANDED_COLLAPSE_MS = 10_000L;
     /** 展开卡片 + 传输按钮开关（用户要求重新打开；如需再关闭改回 false）。 */
@@ -292,6 +299,41 @@ public class IslandView {
     /** 展开态短信验证码卡片里显示完整短信正文。 */
     private TextView mSmsFullText;
     private View mHandle;
+    /** 展开态小白条下拉跟手动画（MIUI 小窗式）。 */
+    private ValueAnimator mHandleAnim;
+    private boolean mHandleDragging;
+    private float mHandleDownY;
+    /** 手指按下的物理屏幕 Y（卡片 scale 后 event.getY 是内容坐标，会被压缩，必须用 rawY）。 */
+    private float mHandleDownRawY;
+    /** 当前下拉物理距离（commit/snapback 从此续接）。 */
+    private float mHandleCurD;
+    /** 下拉开始时的窗口基准（x/y/w/h + 卡片 leftMargin），一次性扩窗避免逐帧抽搐。 */
+    private int mHandleWinX, mHandleWinY, mHandleWinW, mHandleWinH;
+    private int mHandleCardLeft;
+    private boolean mHandleWinBase;
+    /** 下拉扩窗预留的最大 scale（覆盖提交动画放大），窗口一次性扩到该尺寸。 */
+    private static final float HANDLE_MAX_SCALE = 3.3f;
+    /** 下拉基准：卡片宽高、顶边屏幕 Y、到屏幕底的最大行程、目标横向 scale。 */
+    private int mHandleCardW, mHandleCardH;
+    private float mHandleCardTopScreenY, mHandleMaxPull, mHandleTargetScaleX;
+    /** 触发点：手指到屏幕 3/5 高度的物理距离；越过即松手自动铺满并跳转。 */
+    private float mHandleTriggerPull;
+    /** 拖拽期间白条独立挂到 mRoot（避开卡片 scale/clip），记录原卡片内布局以便还原。 */
+    private int mHandleOrigLeft, mHandleOrigTop, mHandleOrigW, mHandleOrigH;
+    /** 白条 detach 前在卡片内的实际 Y（getTop，含前面子 View 高度），用于屏幕定位。 */
+    private int mHandleScreenTop;
+    private boolean mHandleDetached;
+    /**
+     * 下拉放大专用外框：独立于卡片 View，用真实 layout 尺寸增大（圆角固定不拉伸），
+     * 卡片内容只淡出、不缩放。挂在独立的全屏覆盖窗口（不与主岛窗口共享 surface），
+     * 避免扩窗时 x 与卡片 leftMargin 反向补偿的跨进程时序差导致「消失+平移」。
+     */
+    private View mDropFrame;
+    private GradientDrawable mDropFrameBg;
+    private FrameLayout mDropRoot;
+    private WindowManager.LayoutParams mDropWindowParams;
+    private boolean mDropWindowShown;
+    private int mDropBaseLeft, mDropBaseTop, mDropBaseW, mDropBaseH;
     private CameraMorphView mMorphView;
     private LinearLayout mLeftRow;
     private TextView mTitle;
@@ -359,8 +401,12 @@ public class IslandView {
     private int mMode; // 0 none, 1 media, 2 charging, 3 SMS verification code
     private ValueAnimator mAnim;
     private ValueAnimator mAnimY;
-    /** 收起态左右滑「暂时收起/恢复」的水平收缩动画。 */
+    /** 收起态左右滑「暂时收起/恢复」的宽度收窄动画。 */
     private ValueAnimator mDismissAnim;
+    /** 隐藏动画：mBg 外包一层可动态左右内缩的 Drawable，让胶囊从两边收窄且保持圆角。 */
+    private ShrinkDrawable mDismissBg;
+    /** 当前收窄内缩像素（0=完整）；供 outline provider 做渲染层裁切。 */
+    private int mDismissInset;
     private TransportCallback mTransportCb;
     /** 上次展示指纹，相同则跳过一切视图操作。 */
     private String mLastFingerprint;
@@ -849,7 +895,7 @@ public class IslandView {
         };
         mCard = new LinearLayout(mContext) {
             private float mDownX, mDownY;
-            private int mSwipe;     // 展开态：1 打开应用 / -1 收起
+            private int mSwipe;     // 展开态：-1 上滑收起（下滑打开 App 已移除）
             private boolean mSideSwipe; // 收起态：横向滑动（暂时收起/恢复）
 
             @Override
@@ -858,17 +904,34 @@ public class IslandView {
                 if (action == MotionEvent.ACTION_DOWN) {
                     mDownX = event.getX();
                     mDownY = event.getY();
+                    mHandleDownRawY = event.getRawY();
                     mSwipe = 0;
                     mSideSwipe = false;
+                    // 小白条热区：记下候选起点，-1 表示不在热区。
+                    mHandleDownY = inHandleHotZone(mDownX, mDownY) ? mDownY : -1f;
                 } else if (action == MotionEvent.ACTION_MOVE && mSwipe == 0 && !mSideSwipe) {
                     final float dx = event.getX() - mDownX;
                     final float dy = event.getY() - mDownY;
+                    final float rawDy = event.getRawY() - mHandleDownRawY;
+                    // 小白条下拉：仅向下，进入跟手拖拽（MIUI 小窗式）。
+                    // 判定与进度一律用 rawDy（物理位移）；卡片 scale 后 event.getY
+                    // 是内容坐标会被反矩阵压缩，用它算会导致底边追不上手指。
+                    if (mHandleDownY >= 0f && mExpanded && !mAnimating && !mLaunching
+                            && rawDy > HANDLE_DRAG_START_DP * mDensity
+                            && rawDy > Math.abs(dx) * 1.2f) {
+                        if (!mHandleDragging) prepareHandleWindow();
+                        mHandleDragging = true;
+                        mHandler.removeCallbacks(mAutoCollapse);
+                        cancelChildren(event);
+                        applyHandleDrag(rawDy);
+                        return true;
+                    }
                     if (mExpanded && !mAnimating && !mLaunching
                             && (mSeek == null || !mSeek.isDragging())) {
-                        // 展开态：上下滑
-                        if (Math.abs(dy) > (SWIPE_UP_THRESHOLD_DP * mDensity)
+                        // 展开态：仅上滑收起；下滑不再打开 App。
+                        if (dy < -(SWIPE_UP_THRESHOLD_DP * mDensity)
                                 && Math.abs(dy) > Math.abs(dx) * 1.2f) {
-                            mSwipe = dy > 0 ? 1 : -1;
+                            mSwipe = -1;
                             cancelChildren(event);
                         }
                     } else if (!mExpanded && !mAnimating && mMode != 0) {
@@ -879,16 +942,26 @@ public class IslandView {
                         }
                     }
                 }
+                if (mHandleDragging) {
+                    final float dy = event.getRawY() - mHandleDownRawY;
+                    if (action == MotionEvent.ACTION_MOVE) {
+                        applyHandleDrag(dy);
+                    } else if (action == MotionEvent.ACTION_UP) {
+                        mHandleDragging = false;
+                        // 手指到达屏幕 3/5 触发点即提交；松手后动画自行铺满再跳转。
+                        if (dy >= mHandleTriggerPull) animateHandleCommit(dy);
+                        else animateHandleSnapBack();
+                    } else if (action == MotionEvent.ACTION_CANCEL) {
+                        mHandleDragging = false;
+                        animateHandleSnapBack();
+                    }
+                    return true;
+                }
                 if (mSwipe != 0) {
                     if (action == MotionEvent.ACTION_UP) {
-                        final int direction = mSwipe;
                         mSwipe = 0;
                         mHandler.removeCallbacks(mAutoCollapse);
-                        if (direction > 0 && mMode == 1) {
-                            openMediaApp(true);
-                        } else {
-                            collapseAnimated();
-                        }
+                        collapseAnimated();
                     } else if (action == MotionEvent.ACTION_CANCEL) {
                         mSwipe = 0;
                     }
@@ -918,8 +991,25 @@ public class IslandView {
         mBg = new GradientDrawable();
         mBg.setColor(BG);
         mBg.setCornerRadius(dp(23));
-        mCard.setBackground(mBg);
-        mCard.setClipToOutline(true); // 子 View（封面等）裁进圆角，不再越出卡片圆角
+        mDismissBg = new ShrinkDrawable(mBg);
+        mCard.setBackground(mDismissBg);
+        // 隐藏动画的渲染层裁切：动态 outline 是左右内缩的胶囊，clipToOutline
+        // 会把左右行文字/图标等所有子 View 一起裁进这个轮廓——它们在收窄时
+        // 位置不动，只是被从两边裁掉，真正实现「从两边向内消失」。
+        // 这比 setClipBounds 可靠（后者在此悬浮窗 View 上不裁剪子 View）。
+        mCard.setClipToOutline(true);
+        mCard.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(android.view.View view, Outline outline) {
+                final int w = view.getWidth(), h = view.getHeight();
+                if (w <= 0 || h <= 0) return;
+                final int inset = Math.min(mDismissInset, w / 2);
+                final int left = inset, right = w - inset;
+                if (right <= left) return; // 完全收窄：空 outline，全部裁掉
+                // 收起态高度小 → 全圆角胶囊；展开态按大圆角。
+                final float radius = mExpanded ? dp(20) : h / 2f;
+                outline.setRoundRect(left, 0, right, h, radius);
+            }
+        });
 
         // ===== 收起态头部：[缩略图][空档][等化器/电量] =====
         mHeader = new LinearLayout(mContext);
@@ -1143,6 +1233,16 @@ public class IslandView {
         });
         mCard.addView(mHandle, handleLp);
 
+        // 下拉放大外框：真实尺寸增大、圆角固定（卡片本身不 scale）。
+        mDropFrame = new View(mContext);
+        mDropFrameBg = new GradientDrawable();
+        mDropFrameBg.setColor(EXPANDED_BG);
+        mDropFrameBg.setCornerRadius(dp(EXPANDED_CORNER_DP));
+        mDropFrame.setBackground(mDropFrameBg);
+        mDropFrame.setVisibility(View.GONE);
+        // 独立全屏覆盖层：下拉外框/白条挂这里，主岛 surface 全程不动。
+        mDropRoot = new FrameLayout(mContext);
+        mDropRoot.addView(mDropFrame, new FrameLayout.LayoutParams(1, 1));
         mRoot.addView(mCard);
 
         // ===== 多岛共存：次岛小球 =====
@@ -1552,6 +1652,10 @@ public class IslandView {
         mCard.setPivotY(0f);
         mCard.setScaleX(1f);
         mCard.setScaleY(1f);
+        // 上面把图标 translationX 清零了；隐藏岛需重新落定收窄视觉，否则刷新时复活。
+        if (!mDismissAnimating && isDismissed()) {
+            applyDismissVisual(1f, cl.width, cl.height);
+        }
         mCard.requestLayout();
         relayout(false);
     }
@@ -1560,6 +1664,9 @@ public class IslandView {
     private void applyExpandedParams() {
         mExpanded = true;
         mCollapsedWidthOverride = 0;
+        // 清掉收起态可能残留的收窄轮廓，否则展开卡片会被 outline 裁窄。
+        mDismissInset = 0;
+        if (mCard != null) mCard.invalidateOutline();
         resetCameraMorph();
         mHandle.setVisibility(View.VISIBLE);
         mBg.setColor(EXPANDED_BG);
@@ -1597,6 +1704,26 @@ public class IslandView {
         mCard.setScaleY(1f);
         mCard.requestLayout();
         relayout(true);
+    }
+
+    /**
+     * 隐藏动画背景：把内部 mBg 画在「左右各内缩 inset」的居中矩形里。
+     * mBg 自带圆角（收起态 = height/2），在窄矩形里仍是胶囊，
+     * 于是卡片从两边收窄，内容不横向变形。
+     */
+    private static final class ShrinkDrawable extends android.graphics.drawable.Drawable {
+        private final android.graphics.drawable.Drawable mInner;
+        private int mInset;
+        ShrinkDrawable(android.graphics.drawable.Drawable inner) { mInner = inner; }
+        void setInset(int px) { mInset = Math.max(0, px); invalidateSelf(); }
+        @Override public void draw(Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            mInner.setBounds(b.left + mInset, b.top, b.right - mInset, b.bottom);
+            mInner.draw(canvas);
+        }
+        @Override public void setAlpha(int a) { mInner.setAlpha(a); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) { mInner.setColorFilter(cf); }
+        @Override public int getOpacity() { return mInner.getOpacity(); }
     }
 
     /**
@@ -1687,6 +1814,8 @@ public class IslandView {
         if (mCard == null) {
             return;
         }
+        // 下拉扩窗期间重排会覆盖 leftMargin 补偿，导致卡片跳位/消失再平移。
+        if (mHandleWinBase) return;
         final LayoutParams cl = (LayoutParams) mCard.getLayoutParams();
         final IslandGeometry.Box pose = expanded ? mGeometry.expanded
                 : mGeometry.collapsed(mMode == 2);
@@ -1771,6 +1900,9 @@ public class IslandView {
     private void applyWindowExtraHeight(int extra) {
         if (mWindowExtraH == extra) return;
         mWindowExtraH = extra;
+        // 下拉扩窗期间绝不改窗口高度：否则刷新/重排会把扩大的窗口缩回，
+        // 表现为大卡片原地消失、从左边重新平移出来。
+        if (mHandleWinBase) return;
         if (mShown && mWindowParams != null) {
             mWindowParams.height = mGeometry.window.height + extra;
             relayoutCurrentY();
@@ -1782,7 +1914,7 @@ public class IslandView {
             final Runnable onEnd) {
         // 取消进行中的 dismiss 动画以免两个 scaleX 动画打架，但「不清除隐藏态」：
         // 验证码走完后重新 attach 媒体岛时，媒体必须保持它原本的隐藏/显示状态。
-        // 用户主动点击隐藏岛恢复是在 onTapped→toggleSwipeDismiss 里处理的，不依赖这里。
+        // 隐藏岛只认左右滑恢复（收起态 dispatchTouchEvent），点击不触发。
         if (mDismissAnim != null) {
             mDismissAnim.cancel();
             mDismissAnim = null;
@@ -1793,6 +1925,14 @@ public class IslandView {
         }
         mAnimating = true;
         mRoot.requestLayout();
+        // 入场缩放锚点统一锁到卡片自身顶边中心。绝不用 cameraPivotX/Y：
+        // 那是屏幕坐标减 leftMargin，下拉扩窗会改 leftMargin，导致锚点落到卡片外，
+        // scale 0.4/0.05→1 视觉上变成「从左右平移进入」。锁卡片中心=原地生长。
+        if (mCard != null) {
+            final LayoutParams ep = (LayoutParams) mCard.getLayoutParams();
+            mCard.setPivotX(ep.width / 2f);
+            mCard.setPivotY(0f);
+        }
         mCard.setScaleX(fromScale);
         mCard.setScaleY(fromScale);
         mAnim = ValueAnimator.ofFloat(fromScale, toScale);
@@ -1918,14 +2058,22 @@ public class IslandView {
         // 动画进行中不强行覆盖，交给 toggleSwipeDismiss 的插值。
         if (!mDismissAnimating) {
             final boolean d = isDismissed();
-            mCard.setAlpha(d ? 0f : 1f);
-            // 岛切换时（如隐藏的媒体→弹出的验证码）必须同步复位 scaleX，
-            // 否则新岛 alpha=1 但仍是收起态的 scaleX=0，宽度收缩看不见。
-            if (!mExpanded) mCard.setScaleX(d ? 0f : 1f);
+            // 隐藏态不再用 alpha 淡出：clipBounds 已把内容裁到 0 宽、背景也收窄到 0。
+            // 必须在切岛/恢复时把 alpha 复位，否则残留的 0 会让新岛不可见。
+            mCard.setAlpha(1f);
+            mCard.setTranslationY(0f); // 清掉小白条下拉跟手残留
+            // 岛切换时（如隐藏的媒体→弹出的验证码）同步落定收窄视觉：
+            // 隐藏岛保持裁窄态，新岛恢复完整；不再是 scaleX 压扁。
+            if (!mExpanded) {
+                applyDismissVisual(d ? 1f : 0f, Math.max(1, mCard.getWidth()),
+                        Math.max(1, mCard.getHeight()));
+            }
         }
         mHeader.setAlpha(1f);
         mBody.setAlpha(1f);
         mHandle.setAlpha(1f);
+        // 复位小白条下拉跟手留下的内容反向缩放/淡化。
+        applyHandleContent(1f, 1f, 1f);
     }
 
     /** Move and reshape the outline into the camera, rather than scale in place. */
@@ -1972,7 +2120,7 @@ public class IslandView {
             try {
                 mCard.draw(capture);
             } finally {
-                mCard.setBackground(mBg);
+                mCard.setBackground(mDismissBg);
                 mCard.setClipToOutline(true);
             }
         }
@@ -2003,6 +2151,9 @@ public class IslandView {
         mAnim.setInterpolator(new android.view.animation.PathInterpolator(
                 0.22f, 0f, 0.25f, 1f));
         mAnim.addUpdateListener(anim -> {
+            // 动画进行中 hide/removeInternal 可能已清掉 mMorphView（切岛/媒体停止），
+            // 判空避免 NPE 导致 SystemUI 崩溃。
+            if (mMorphView == null) return;
             final float p = (float) anim.getAnimatedValue();
             final CameraMorph bounds = new CameraMorph(startLeft, startWidth, startHeight,
                     startTop, startRadius, targetLeft, targetWidth, targetHeight, targetTop, p);
@@ -2058,6 +2209,240 @@ public class IslandView {
         mAnimY.start();
     }
 
+    /** 触摸点是否落在展开卡片底部小白条的手势热区（坐标相对 mCard）。 */
+    private boolean inHandleHotZone(float x, float y) {
+        if (mHandle == null || mHandle.getVisibility() != View.VISIBLE) return false;
+        final float padX = dp(44);
+        final float padTop = dp(18);
+        return x >= mHandle.getLeft() - padX && x <= mHandle.getRight() + padX
+                && y >= mHandle.getTop() - padTop && y <= mCard.getHeight();
+    }
+
+    /**
+     * 小白条下拉（MIUI 小窗式）：卡片 View 完全不 scale。用独立外框 mDropFrame 画
+     * 真实增大的圆角矩形（圆角固定不拉伸）；内容只淡出、保持原尺寸；白条独立跟手。
+     * 进度 p 由手指物理位移驱动，p=1 时外框左右到屏幕两侧、底边到屏幕底。
+     */
+    private void applyHandleDrag(float dy) {
+        if (mCard == null || mDropFrame == null) return;
+        final float d = Math.max(0f, dy);
+        mHandleCurD = d;
+        final float p = Math.min(1f, d / Math.max(1f, mHandleMaxPull));
+        final android.util.DisplayMetrics dm = mContext.getResources().getDisplayMetrics();
+        final int edge = dp(10);
+        // 目标外框（覆盖层=屏幕坐标 0,0）：左右到屏幕两侧、底边到屏幕底。
+        final int targetLeft = edge;
+        final int targetW = dm.widthPixels - 2 * edge;
+        final int targetBottom = dm.heightPixels - dp(4);
+        final int left = Math.round(mDropBaseLeft + (targetLeft - mDropBaseLeft) * p);
+        final int width = Math.round(mDropBaseW + (targetW - mDropBaseW) * p);
+        final int height = Math.round(mDropBaseH + (targetBottom - mDropBaseTop - mDropBaseH) * p);
+        final LayoutParams lp = (LayoutParams) mDropFrame.getLayoutParams();
+        lp.leftMargin = left;
+        lp.topMargin = mDropBaseTop;
+        lp.width = Math.max(1, width);
+        lp.height = Math.max(1, height);
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
+        mDropFrame.setLayoutParams(lp);
+        if (mDropFrame.getVisibility() != View.VISIBLE) mDropFrame.setVisibility(View.VISIBLE);
+        // 卡片背景透明，露出下层放大外框；内容只在原位淡出，不缩放。
+        mCard.setBackground(null);
+        // 内容随下拉逐渐淡化，拉到触发点约六成时完全消失（渐变，不是一下就没）。
+        final float pFade = Math.min(1f,
+                d / Math.max(1f, mHandleTriggerPull * 0.6f));  // 淡出进度：1=全淡
+        // applyHandleContent 第三参是「可见度」：1=完全显示，0=全透明。故传 1-pFade。
+        applyHandleContent(1f, 1f, 1f - pFade);
+        if ((int) d % 200 < 6) {
+            android.util.Log.d("AuraIsland", "handleDrag d=" + Math.round(d)
+                    + " trigger=" + Math.round(mHandleTriggerPull)
+                    + " maxPull=" + Math.round(mHandleMaxPull)
+                    + " fade=" + String.format("%.2f", pFade));
+        }
+        applyHandleBarOffset(d);
+    }
+
+    /**
+     * 拖拽开始时一次性扩窗：窗口是精确包住卡片的有界 surface，不扩容则放大的
+     * 两侧/底部会被裁。一次性扩窗（而非逐帧）避免抽搐；同时把卡片 leftMargin
+     * 右移相同量，保持卡片在屏幕上的锚点不动。
+     * 目标：p=1 时左右扩到屏幕两侧、底边到屏幕底。
+     */
+    private void prepareHandleWindow() {
+        if (mWindowParams == null || mCard == null || mHandleWinBase) return;
+        final LayoutParams cl = (LayoutParams) mCard.getLayoutParams();
+        final int cw = Math.max(1, cl.width), ch = Math.max(1, cl.height);
+        mHandleCardW = cw;
+        mHandleCardH = ch;
+        // 卡片顶边屏幕 Y = 主窗口原点 + 卡片在窗口内 topMargin（主窗口全程不动）。
+        mHandleCardTopScreenY = mWindowParams.y + cl.topMargin;
+        final int cardLeftScreen = mWindowParams.x + cl.leftMargin;
+        final android.util.DisplayMetrics dm = mContext.getResources().getDisplayMetrics();
+        final int screenW = dm.widthPixels, screenH = dm.heightPixels;
+        final int edge = dp(10);
+        mHandleTargetScaleX = Math.max(1f, (float) (screenW - 2 * edge) / cw);
+        // 触发点 = 屏幕 3/5 高度处（绝对坐标，与卡片高度无关）。
+        final int triggerScreenY = Math.round(screenH * 3f / 5f);
+        mHandleTriggerPull = Math.max(dp(40), triggerScreenY - mHandleDownRawY);
+        // 外框铺满终点 = 屏幕底（留 4dp）；至少不短于触发点，保证越过时已铺满。
+        mHandleMaxPull = Math.max(mHandleTriggerPull,
+                screenH - dp(4) - (mHandleCardTopScreenY + ch));
+        // 外框基准 = 卡片在屏幕上的真实矩形（覆盖层是 0,0 全屏，屏幕坐标即覆盖层坐标）。
+        mDropBaseLeft = cardLeftScreen;
+        mDropBaseTop = (int) mHandleCardTopScreenY;
+        mDropBaseW = cw;
+        mDropBaseH = ch;
+        // 主岛窗口 x/leftMargin 一律不动；只在下拉期间挂全屏覆盖层画外框+白条。
+        mDropWindowParams = new WindowManager.LayoutParams(
+                screenW, screenH,
+                2038, // 比主岛(2039)低一级：外框在主岛下层，内容才能浮在上面渐淡
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        mDropWindowParams.gravity = Gravity.TOP | Gravity.LEFT;
+        mDropWindowParams.x = 0;
+        mDropWindowParams.y = 0;
+        try {
+            mWm.addView(mDropRoot, mDropWindowParams);
+            mDropWindowShown = true;
+        } catch (Throwable t) {
+            android.util.Log.w("AuraIsland", "add drop overlay failed", t);
+            mDropWindowShown = false;
+        }
+        mHandleWinBase = true;
+        detachHandleToRoot();
+    }
+
+    /** 把白条从卡片移到窗口根：不受卡片 scale/outline 裁切，尺寸恒定、位置精确到手指。 */
+    private void detachHandleToRoot() {
+        if (mHandle == null || mHandleDetached) return;
+        final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) mHandle.getLayoutParams();
+        mHandleOrigW = lp.width;
+        mHandleOrigH = lp.height;
+        mHandleOrigLeft = lp.leftMargin;
+        mHandleOrigTop = lp.topMargin;
+        mHandleScreenTop = mHandle.getTop(); // 实际布局 Y（含前面子 View 高度）
+        mCard.removeView(mHandle);
+        final FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(
+                mHandleOrigW, mHandleOrigH);
+        rlp.gravity = Gravity.TOP | Gravity.LEFT;
+        mDropRoot.addView(mHandle, rlp);
+        mHandleDetached = true;
+    }
+
+    /** 松手后把白条还给卡片，恢复原布局位置。 */
+    private void attachHandleBack() {
+        if (mHandle == null || !mHandleDetached) return;
+        mDropRoot.removeView(mHandle);
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(mHandleOrigW, mHandleOrigH);
+        lp.leftMargin = mHandleOrigLeft;
+        lp.topMargin = mHandleOrigTop;
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        mCard.addView(mHandle, lp);
+        mHandleDetached = false;
+    }
+
+    /** 松手后移除下拉覆盖层、恢复卡片背景；主岛窗口全程没动，无需恢复。 */
+    private void restoreHandleWindow() {
+        if (!mHandleWinBase) return;
+        mHandleWinBase = false;
+        attachHandleBack();
+        if (mHandle != null) mHandle.setTranslationY(0f);
+        if (mDropFrame != null) mDropFrame.setVisibility(View.GONE);
+        if (mCard != null) mCard.setBackground(mDismissBg);
+        if (mDropWindowShown) {
+            try { mWm.removeView(mDropRoot); } catch (Throwable ignored) { }
+            mDropWindowShown = false;
+        }
+        android.util.Log.d("AuraIsland", "restoreWindow(drop-overlay) exp=" + mExpanded);
+    }
+
+    /**
+     * 白条跟手：白条已独立挂到 mRoot，直接用窗口坐标定位——不受卡片 scale/outline 裁切，
+     * 尺寸恒定。X 固定在卡片水平中心，Y = 初始白条屏幕 Y + 下拉距离 d（手指到哪到哪）。
+     */
+    private void applyHandleBarOffset(float d) {
+        if (mHandle == null || !mHandleDetached) return;
+        // 覆盖层=屏幕坐标：白条中心精确对齐手指当前屏幕 Y（手指到哪白条到哪）。
+        final int centerX = mDropBaseLeft + mDropBaseW / 2;
+        final int topY = Math.round(mHandleDownRawY + d - mHandleOrigH / 2f);
+        final FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) mHandle.getLayoutParams();
+        lp.leftMargin = centerX - mHandleOrigW / 2;
+        lp.topMargin = topY;
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
+        mHandle.setLayoutParams(lp);
+    }
+
+    /**
+     * 轮廓放大时，内容（含白条）反向缩放保持原尺寸；内容按 [alpha] 淡化，白条保持不透明。
+     * X/Y 分别反向抵消，白条只按 invScaleY 抵消（保持细条、位置随底边）。
+     */
+    private void applyHandleContent(float invScaleX, float invScaleY, float alpha) {
+        setContentScale(mHeader, invScaleX, invScaleY);
+        setContentScale(mBody, invScaleX, invScaleY);
+        if (mLyricsBox != null) setContentScale(mLyricsBox, invScaleX, invScaleY);
+        if (mSmsBody != null) setContentScale(mSmsBody, invScaleX, invScaleY);
+        // 白条拖拽期间独立挂到 mRoot，不受卡片缩放，无需反向缩放。
+        if (mHeader != null) mHeader.setAlpha(alpha);
+        if (mBody != null) mBody.setAlpha(alpha);
+        if (mLyricsBox != null) mLyricsBox.setAlpha(alpha);
+        if (mSmsBody != null) mSmsBody.setAlpha(alpha);
+    }
+
+    private static void setContentScale(View v, float sx, float sy) {
+        if (v == null) return;
+        v.setPivotX(v.getWidth() / 2f);
+        v.setPivotY(0f);
+        v.setScaleX(sx);
+        v.setScaleY(sy);
+    }
+
+    /** 松手已达提交距离：外框铺满到屏宽/屏幕底、内容淡尽，再启动音乐 App。 */
+    private void animateHandleCommit(float dy) {
+        if (mCard == null) return;
+        if (mHandleAnim != null) mHandleAnim.cancel();
+        final float fromD = mHandleCurD;
+        mHandleAnim = ValueAnimator.ofFloat(fromD, mHandleMaxPull);
+        mHandleAnim.setDuration(220);
+        mHandleAnim.setInterpolator(new DecelerateInterpolator());
+        mHandleAnim.addUpdateListener(a -> applyHandleDrag((float) a.getAnimatedValue()));
+        mHandleAnim.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator animation) {
+                // 外框使命完成：立即恢复外框/窗口/内容，避免 App 启动回调不来时
+                // 留下全屏黑框。
+                applyHandleContent(1f, 1f, 1f);
+                restoreHandleWindow();
+                openMediaApp();
+                // 进入播放器时立刻隐藏岛：App 有自己的界面，不该留下展开卡片
+                // 刷新滞留一秒；controller 也会在前台期间保持隐藏、不回落充电岛。
+                hide();
+            }
+        });
+        mHandleAnim.start();
+    }
+
+    /** 松手未达提交距离：外框与内容一起回弹到原位。 */
+    private void animateHandleSnapBack() {
+        if (mCard == null) return;
+        if (mHandleAnim != null) mHandleAnim.cancel();
+        final float fromD = mHandleCurD;
+        mHandleAnim = ValueAnimator.ofFloat(fromD, 0f);
+        mHandleAnim.setDuration(280);
+        mHandleAnim.setInterpolator(new OvershootInterpolator(0.9f));
+        mHandleAnim.addUpdateListener(a -> applyHandleDrag((float) a.getAnimatedValue()));
+        mHandleAnim.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator animation) {
+                applyHandleContent(1f, 1f, 1f);
+                if (mHandle != null) mHandle.setTranslationY(0f);
+                restoreHandleWindow();
+            }
+        });
+        mHandleAnim.start();
+    }
+
     /** Expand the destination app from this card while its overlay fades away. */
     private final Runnable mLaunchFallback = this::onAppLaunchAnimationStart;
 
@@ -2072,6 +2457,8 @@ public class IslandView {
         mHandler.removeCallbacks(mAutoCollapse);
         if (!mTransportCb.onOpenApp(mCard, smallWindow)) {
             mLaunching = false;
+            applyHandleContent(1f, 1f, 1f);
+            restoreHandleWindow();
             scheduleAutoCollapse();
             return;
         }
@@ -2116,6 +2503,9 @@ public class IslandView {
                 mCard.setAlpha(1f);
                 mCard.setScaleX(1f);
                 mCard.setScaleY(1f);
+                mCard.setTranslationY(0f); // 清掉小白条下拉跟手残留的位移
+                applyHandleContent(1f, 1f, 1f); // 复位内容反向缩放/淡化
+                restoreHandleWindow();     // 恢复下拉扩大的窗口
                 if (!mCancelled && mShown && !mClosing) {
                     applyCollapsedParams();
                     attach(false);
@@ -2150,9 +2540,8 @@ public class IslandView {
         if (mAnimating || mMode == 2 || mExpanded) {
             return;
         }
-        // 「暂时收起」态下的点击也算恢复（与左右滑一致），不展开卡片。
+        // 「暂时收起」态只认左右滑恢复；点击该区域不响应（用户明确要求）。
         if (isDismissed()) {
-            toggleSwipeDismiss();
             return;
         }
         expandAnimated();
@@ -2222,11 +2611,14 @@ public class IslandView {
         mDismissedByMode[mode] = dismissed;
         mHandler.removeCallbacks(mAutoCollapse);
         android.util.Log.d("AuraIsland", "swipe dismiss mode=" + mode + " =" + dismissed);
-        // 水平方向「从两边向中心」收缩/展开：pivot 在卡片水平中心，
-        // scaleX 1→0 收拢、0→1 展开，alpha 同步淡入淡出。
-        mCard.setPivotX(mCard.getWidth() / 2f);
-        final float from = dismissed ? 1f : 0f;
-        final float to = dismissed ? 0f : 1f;
+        // 「两边向中心收窄」：内容不横向变形，只把卡片可见区域从左右两侧裁窄。
+        // - 背景走 ShrinkDrawable：把胶囊画在左右内缩的居中矩形里（保持圆角）；
+        // - 内容走 clipBounds：左右行文字原地不动，仅被裁掉越界部分，从两边向内消失；
+        // - 左右图标 translationX 跟随各自边缘向内移动。
+        final int fullW = Math.max(1, mCard.getWidth());
+        final int fullH = Math.max(1, mCard.getHeight());
+        final float from = dismissed ? 0f : 1f;   // 0=收窄, 1=完整
+        final float to = dismissed ? 1f : 0f;     // progress (收窄程度)
         if (mDismissAnim != null) mDismissAnim.cancel();
         mDismissAnimating = true;
         mDismissAnim = ValueAnimator.ofFloat(from, to);
@@ -2234,10 +2626,8 @@ public class IslandView {
         mDismissAnim.setInterpolator(dismissed
                 ? new AccelerateInterpolator(1.4f) : new DecelerateInterpolator(1.6f));
         mDismissAnim.addUpdateListener(a -> {
-            final float v = (float) a.getAnimatedValue();
-            if (mCard == null) return;
-            mCard.setScaleX(v);
-            mCard.setAlpha(v);
+            final float p = (float) a.getAnimatedValue();   // 0=完整, 1=完全收窄
+            applyDismissVisual(p, fullW, fullH);
         });
         mDismissAnim.addListener(new AnimatorListenerAdapter() {
             @Override public void onAnimationCancel(android.animation.Animator animation) {
@@ -2248,11 +2638,30 @@ public class IslandView {
                 if (mCard == null) return;
                 // 用该岛当前的隐藏态复位（动画期间可能又切了岛）。
                 final boolean d = isDismissed();
-                mCard.setScaleX(d ? 0f : 1f);
-                mCard.setAlpha(d ? 0f : 1f);
+                applyDismissVisual(d ? 1f : 0f, fullW, fullH);
             }
         });
         mDismissAnim.start();
+    }
+
+    /**
+     * 按收窄进度[p=0完整 / p=1完全收窄]落定视觉状态：背景内缩、内容裁剪、图标贴边。
+     * 文字行不设平移，故不会被拉伸，只是被 clipBounds 从两侧裁掉。
+     */
+    private void applyDismissVisual(float p, int w, int h) {
+        if (mCard == null) return;
+        final int inset = Math.round(w / 2f * p);
+        mDismissInset = inset;
+        if (mDismissBg != null) mDismissBg.setInset(inset);
+        // 重新计算 outline → clipToOutline 把左右行文字/图标裁进收窄后的胶囊。
+        mCard.invalidateOutline();
+        mCard.invalidate();
+        // 图标贴着收缩后的边缘：初始 leftMargin=margin，故只需再内移
+        // (inset - margin)，而不是 inset（那样会越过中心跑到对侧）。
+        final int margin = dp(3);
+        final float shift = Math.max(0f, inset - margin);
+        if (mThumbIcon != null) mThumbIcon.setTranslationX(shift);
+        if (mEq != null) mEq.setTranslationX(-shift);
     }
 
     /** 清掉「当前 mode」的暂时收起态（展开该岛时用），不动其它岛。 */
@@ -2264,6 +2673,7 @@ public class IslandView {
         mDismissAnimating = false;
         if (mMode >= 0 && mMode < mDismissedByMode.length) mDismissedByMode[mMode] = false;
         if (mCard != null) {
+            applyDismissVisual(0f, Math.max(1, mCard.getWidth()), Math.max(1, mCard.getHeight()));
             mCard.setScaleX(1f);
             mCard.setAlpha(1f);
         }
@@ -2280,6 +2690,7 @@ public class IslandView {
         }
         mDismissAnimating = false;
         if (mCard != null) {
+            applyDismissVisual(0f, Math.max(1, mCard.getWidth()), Math.max(1, mCard.getHeight()));
             mCard.setScaleX(1f);
             mCard.setAlpha(1f);
         }
