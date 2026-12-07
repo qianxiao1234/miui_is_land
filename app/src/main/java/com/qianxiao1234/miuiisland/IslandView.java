@@ -43,11 +43,10 @@ import android.widget.TextView;
  *   按钮=等效点击；背板=只重置计时；收起态点按=展开；展开态上滑=收回）。
  */
 public class IslandView {
-    /** 澎湃 3 岛体为纯黑不透明，贴在挖孔区不透底。 */
-    private static final int BG = Color.rgb(0, 0, 0);
-    private static final int EXPANDED_BG = Color.rgb(8, 8, 10);
+    private static final int BG = Color.argb(238, 12, 12, 14);
+    private static final int EXPANDED_BG = Color.rgb(12, 12, 14);
     /** 展开卡片全局圆角（dp）：卡片背板与歌曲封面共用同一值，改这里即可全局生效。 */
-    private static final int EXPANDED_CORNER_DP = 26;
+    private static final int EXPANDED_CORNER_DP = 20;
     private static final float SWIPE_UP_THRESHOLD_DP = 35f;
     /** 小白条下拉：启动拖拽的最小距离 / 松手提交到打开 App 的距离（dp）。 */
     private static final float HANDLE_DRAG_START_DP = 10f;
@@ -199,9 +198,9 @@ public class IslandView {
         SeekView(Context c) {
             super(c);
             final float d = c.getResources().getDisplayMetrics().density;
-            mTrackH = Math.max(1.5f, 2f * d);
-            mKnobR = Math.max(2.5f, 4f * d);
-            mTrack.setColor(0x40FFFFFF);
+            mTrackH = Math.max(2f, 3f * d);
+            mKnobR = Math.max(3f, 5f * d);
+            mTrack.setColor(0xFF6A6A70);
             mFill.setColor(0xFFF2F2F2);
             mKnob.setColor(0xFFFFFFFF);
             setClickable(true); // 让父容器把事件分发进来
@@ -420,15 +419,6 @@ public class IslandView {
     private IslandGeometry mGeometry;
 
     private int dp(float value) { return Math.round(value * mDensity); }
-
-    /** 轻触觉反馈；窗口未挂载时静默失败。 */
-    private void haptic(int type) {
-        try {
-            if (mCard != null && mCard.isAttachedToWindow()) {
-                mCard.performHapticFeedback(type, android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
-            }
-        } catch (Throwable ignored) { }
-    }
     private float cameraPivotX() {
         return mGeometry.cameraX - mGeometry.window.left
                 - ((LayoutParams) mCard.getLayoutParams()).leftMargin;
@@ -1016,7 +1006,7 @@ public class IslandView {
                 final int left = inset, right = w - inset;
                 if (right <= left) return; // 完全收窄：空 outline，全部裁掉
                 // 收起态高度小 → 全圆角胶囊；展开态按大圆角。
-                final float radius = mExpanded ? dp(EXPANDED_CORNER_DP) : h / 2f;
+                final float radius = mExpanded ? dp(20) : h / 2f;
                 outline.setRoundRect(left, 0, right, h, radius);
             }
         });
@@ -1296,9 +1286,8 @@ public class IslandView {
             if (mAnimating) {
                 return;
             }
-            // 展开态：点卡片空白区域收起（澎湃 3 行为），封面仍然只负责跳 App。
+            // 展开态卡片空白区不再跳音乐 App（只有封面 mArt 自己处理跳转）。
             if (mExpanded) {
-                collapseAnimated();
                 return;
             }
             if (mMode == 1 || mMode == 3) {
@@ -2555,7 +2544,6 @@ public class IslandView {
         if (isDismissed()) {
             return;
         }
-        haptic(android.view.HapticFeedbackConstants.CLOCK_TICK);
         expandAnimated();
         scheduleAutoCollapse();
     }
@@ -2589,7 +2577,6 @@ public class IslandView {
             applyCollapsedParams();
             return;
         }
-        haptic(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
         // Move the card up into the actual camera position while reshaping it.
         animateToCamera(320, () -> {
             // Restore the capsule inside the same compositor surface.
