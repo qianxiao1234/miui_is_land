@@ -43,9 +43,10 @@ import android.widget.TextView;
  *   按钮=等效点击；背板=只重置计时；收起态点按=展开；展开态上滑=收回）。
  */
 public class IslandView {
-    private static final int BG = Color.argb(238, 12, 12, 14);
-    private static final int EXPANDED_BG = Color.rgb(12, 12, 14);
-    /** 展开卡片全局圆角（dp）：卡片背板与歌曲封面共用同一值，改这里即可全局生效。 */
+    /** 澎湃3颜色：收起岛体纯黑不透底，展开态近黑 #F71A1A1A。 */
+    private static final int BG = Color.rgb(0, 0, 0);
+    private static final int EXPANDED_BG = Color.argb(247, 26, 26, 26); // #F71A1A1A
+    /** 澎湃3 island_radius=30dp；展开卡片背板与封面共用，拖拽时不拉伸。 */
     private static final int EXPANDED_CORNER_DP = 20;
     private static final float SWIPE_UP_THRESHOLD_DP = 35f;
     /** 小白条下拉：启动拖拽的最小距离 / 松手提交到打开 App 的距离（dp）。 */
@@ -198,9 +199,10 @@ public class IslandView {
         SeekView(Context c) {
             super(c);
             final float d = c.getResources().getDisplayMetrics().density;
-            mTrackH = Math.max(2f, 3f * d);
-            mKnobR = Math.max(3f, 5f * d);
-            mTrack.setColor(0xFF6A6A70);
+            // 澎湃3：进度条 2dp 细轨、半透明白轨道。
+            mTrackH = Math.max(1.5f, 2f * d);
+            mKnobR = Math.max(2.5f, 4f * d);
+            mTrack.setColor(0x40FFFFFF);
             mFill.setColor(0xFFF2F2F2);
             mKnob.setColor(0xFFFFFFFF);
             setClickable(true); // 让父容器把事件分发进来
@@ -318,6 +320,16 @@ public class IslandView {
     private float mHandleCardTopScreenY, mHandleMaxPull, mHandleTargetScaleX;
     /** 触发点：手指到屏幕 3/5 高度的物理距离；越过即松手自动铺满并跳转。 */
     private float mHandleTriggerPull;
+    // ===== 澎湃3下拉参数（源自 miui.systemui.plugin 反编译）=====
+    /** mini_window_max_trigger_threshold=60dp：内容淡出分母 + 自动触发点。 */
+    private static final float HYPER_MAX_TRIGGER_DP = 60f;
+    /** 松手提交的最小位移：从原生 15dp 提到 30dp，避免轻甩误触发（仅速度通道用）。 */
+    private static final float HYPER_TRIGGER_DP = 30f;
+    /** 松手提交的距离通道：位移达 80dp 直接提交，不看速度。 */
+    private static final float HYPER_COMMIT_DIST_DP = 80f;
+    /** 松手提交的最小 Y 速度（px/s，澎湃源码 1000）。 */
+    private static final float HYPER_MIN_VELOCITY = 1000f;
+    private android.view.VelocityTracker mHyperVt;
     /** 拖拽期间白条独立挂到 mRoot（避开卡片 scale/clip），记录原卡片内布局以便还原。 */
     private int mHandleOrigLeft, mHandleOrigTop, mHandleOrigW, mHandleOrigH;
     /** 白条 detach 前在卡片内的实际 Y（getTop，含前面子 View 高度），用于屏幕定位。 */
@@ -333,6 +345,9 @@ public class IslandView {
     private FrameLayout mDropRoot;
     private WindowManager.LayoutParams mDropWindowParams;
     private boolean mDropWindowShown;
+    /** 单图层下拉：卡片原始布局 + 主窗口原始高度，松手后据此还原。 */
+    private int mHandleCardOrigTopMargin, mHandleCardOrigHeight, mHandleWinOrigHeight;
+    private float mHandleCardOrigLeftMargin;
     private int mDropBaseLeft, mDropBaseTop, mDropBaseW, mDropBaseH;
     private CameraMorphView mMorphView;
     private LinearLayout mLeftRow;
@@ -419,6 +434,17 @@ public class IslandView {
     private IslandGeometry mGeometry;
 
     private int dp(float value) { return Math.round(value * mDensity); }
+
+    /** 轻触觉反馈；窗口未挂载时静默失败。 */
+    private void haptic(int type) {
+        try {
+            if (mCard != null && mCard.isAttachedToWindow()) {
+                mCard.performHapticFeedback(type,
+                        android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+            }
+        } catch (Throwable ignored) { }
+    }
+
     private float cameraPivotX() {
         return mGeometry.cameraX - mGeometry.window.left
                 - ((LayoutParams) mCard.getLayoutParams()).leftMargin;
@@ -907,6 +933,9 @@ public class IslandView {
                     mHandleDownRawY = event.getRawY();
                     mSwipe = 0;
                     mSideSwipe = false;
+                    if (mHyperVt == null) mHyperVt = android.view.VelocityTracker.obtain();
+                    else mHyperVt.clear();
+                    mHyperVt.addMovement(event);
                     // 小白条热区：记下候选起点，-1 表示不在热区。
                     mHandleDownY = inHandleHotZone(mDownX, mDownY) ? mDownY : -1f;
                 } else if (action == MotionEvent.ACTION_MOVE && mSwipe == 0 && !mSideSwipe) {
@@ -921,8 +950,10 @@ public class IslandView {
                             && rawDy > Math.abs(dx) * 1.2f) {
                         if (!mHandleDragging) prepareHandleWindow();
                         mHandleDragging = true;
+                        if (mHyperVt != null) mHyperVt.addMovement(event);
                         mHandler.removeCallbacks(mAutoCollapse);
                         cancelChildren(event);
+                        // 纯松手判定：MOVE 中只跟手，不自动提交（避免轻拉误触发）。
                         applyHandleDrag(rawDy);
                         return true;
                     }
@@ -945,12 +976,28 @@ public class IslandView {
                 if (mHandleDragging) {
                     final float dy = event.getRawY() - mHandleDownRawY;
                     if (action == MotionEvent.ACTION_MOVE) {
+                        if (mHyperVt != null) mHyperVt.addMovement(event);
+                        // 纯松手判定：MOVE 中只跟手，不自动提交。
                         applyHandleDrag(dy);
                     } else if (action == MotionEvent.ACTION_UP) {
                         mHandleDragging = false;
-                        // 手指到达屏幕 3/5 触发点即提交；松手后动画自行铺满再跳转。
-                        if (dy >= mHandleTriggerPull) animateHandleCommit(dy);
-                        else animateHandleSnapBack();
+                        // 松手提交判定（两条任一满足即提交）：
+                        // 1) 位移够远（80dp）——手指拉到底停住再松手也能触发；
+                        // 2) 轻快上甩：速度>1000px/s 且位移>30dp。
+                        float vel = 0f;
+                        if (mHyperVt != null) {
+                            mHyperVt.addMovement(event);
+                            mHyperVt.computeCurrentVelocity(1000);
+                            vel = mHyperVt.getYVelocity();
+                        }
+                        final boolean farEnough = dy >= dp(HYPER_COMMIT_DIST_DP);
+                        final boolean fling = vel > HYPER_MIN_VELOCITY
+                                && dy >= dp(HYPER_TRIGGER_DP);
+                        if (farEnough || fling) {
+                            animateHandleCommit(dy);
+                        } else {
+                            animateHandleSnapBack();
+                        }
                     } else if (action == MotionEvent.ACTION_CANCEL) {
                         mHandleDragging = false;
                         animateHandleSnapBack();
@@ -1053,8 +1100,8 @@ public class IslandView {
         mBody.setVisibility(View.GONE);
 
         mArt = new ImageView(mContext);
-        // 左对齐 + 顶部对齐：卡片内边距本身就是封面与卡片左/上边缘的间距。
-        // 高度取 109dp，使封面底边与右侧播放控制按钮底边对齐（真机实测 104dp 时高 13px）。
+        // 顶部对齐，保持展开态原本的上边距；下拉长高时由 applyHandleDrag
+        // 用 translationY 让封面与右侧居中信息列同步下移。
         LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(109), dp(109));
         artLp.gravity = Gravity.TOP | Gravity.START;
         mArt.setLayoutParams(artLp);
@@ -2219,46 +2266,50 @@ public class IslandView {
     }
 
     /**
-     * 小白条下拉（MIUI 小窗式）：卡片 View 完全不 scale。用独立外框 mDropFrame 画
-     * 真实增大的圆角矩形（圆角固定不拉伸）；内容只淡出、保持原尺寸；白条独立跟手。
-     * 进度 p 由手指物理位移驱动，p=1 时外框左右到屏幕两侧、底边到屏幕底。
+     * 小白条下拉（单图层）：直接改卡片自身 layout 尺寸向下长高，圆角固定不拉伸，
+     * 宽度不变、屏幕锚点不动。内容只淡出、保持原尺寸；白条独立跟手。
+     * 只有一层卡片，没有第二层外框，因此不会出现两个卡片叠加。
      */
     private void applyHandleDrag(float dy) {
-        if (mCard == null || mDropFrame == null) return;
+        if (mCard == null || mWindowParams == null) return;
         final float d = Math.max(0f, dy);
         mHandleCurD = d;
-        final float p = Math.min(1f, d / Math.max(1f, mHandleMaxPull));
         final android.util.DisplayMetrics dm = mContext.getResources().getDisplayMetrics();
-        final int edge = dp(10);
-        // 目标外框（覆盖层=屏幕坐标 0,0）：左右到屏幕两侧、底边到屏幕底。
-        final int targetLeft = edge;
-        final int targetW = dm.widthPixels - 2 * edge;
-        final int targetBottom = dm.heightPixels - dp(4);
-        final int left = Math.round(mDropBaseLeft + (targetLeft - mDropBaseLeft) * p);
-        final int width = Math.round(mDropBaseW + (targetW - mDropBaseW) * p);
-        final int height = Math.round(mDropBaseH + (targetBottom - mDropBaseTop - mDropBaseH) * p);
-        final LayoutParams lp = (LayoutParams) mDropFrame.getLayoutParams();
-        lp.leftMargin = left;
-        lp.topMargin = mDropBaseTop;
-        lp.width = Math.max(1, width);
-        lp.height = Math.max(1, height);
-        lp.gravity = Gravity.TOP | Gravity.LEFT;
-        mDropFrame.setLayoutParams(lp);
-        if (mDropFrame.getVisibility() != View.VISIBLE) mDropFrame.setVisibility(View.VISIBLE);
-        // 卡片背景透明，露出下层放大外框；内容只在原位淡出，不缩放。
-        mCard.setBackground(null);
-        // 内容随下拉逐渐淡化，拉到触发点约六成时完全消失（渐变，不是一下就没）。
-        final float pFade = Math.min(1f,
-                d / Math.max(1f, mHandleTriggerPull * 0.6f));  // 淡出进度：1=全淡
-        // applyHandleContent 第三参是「可见度」：1=完全显示，0=全透明。故传 1-pFade。
-        applyHandleContent(1f, 1f, 1f - pFade);
-        if ((int) d % 200 < 6) {
-            android.util.Log.d("AuraIsland", "handleDrag d=" + Math.round(d)
-                    + " trigger=" + Math.round(mHandleTriggerPull)
-                    + " maxPull=" + Math.round(mHandleMaxPull)
-                    + " fade=" + String.format("%.2f", pFade));
+        // 澎湃3 afterFriction：t=clamp(d/屏宽), fric=(t³/3 - t² + t)*屏宽。
+        final float fric = afterFriction(d, Math.max(1f, dm.widthPixels));
+        final int top = Math.round(mDropBaseTop + fric * 0.5f);
+        final int height = Math.round(mDropBaseH + fric);
+        // 卡片自身：宽度不变，高度向下长高，顶边下移 fric*0.5。
+        // leftMargin 补偿 = 窗口原点不变下，卡片 top 下移不影响 X；保持原 leftMargin。
+        final LayoutParams cl = (LayoutParams) mCard.getLayoutParams();
+        cl.width = mHandleCardW;
+        cl.height = Math.max(1, height);
+        cl.topMargin = top - mWindowParams.y;
+        cl.leftMargin = (int) mHandleCardOrigLeftMargin;
+        cl.gravity = Gravity.TOP | Gravity.LEFT;
+        mCard.setLayoutParams(cl);
+        mCard.invalidateOutline();
+        // 卡片底色就是它自己，无需透明度变化——内容淡出即可，轮廓只有一个。
+        final float visible = 1f - Math.min(1f, d / dp(HYPER_MAX_TRIGGER_DP));
+        applyHandleContent(1f, 1f, visible);
+        // 封面顶部对齐，右侧信息列居中：卡片长高 Δ 时信息列下移 Δ/2。
+        // 给封面同样的 translationY，使两者同步，避免封面固定在顶部。
+        if (mArt != null) {
+            mArt.setTranslationY((height - mHandleCardOrigHeight) / 2f);
         }
-        applyHandleBarOffset(d);
+        // 白条贴卡片底边。
+        applyHandleBarOffset(0f, top + height);
+        if ((int) d % 30 < 3) {
+            android.util.Log.d("AuraIsland", "handleDrag d=" + Math.round(d)
+                    + " fric=" + Math.round(fric)
+                    + " visible=" + String.format("%.2f", visible));
+        }
+    }
+
+    /** 澎湃3 afterFriction 阻尼：t=clamp(|d|/base), (t³/3 - t² + t)*base。 */
+    private static float afterFriction(float d, float base) {
+        final float t = Math.min(1f, Math.abs(d) / Math.max(1f, base));
+        return ((t * t * t) / 3f - t * t + t) * base;
     }
 
     /**
@@ -2273,43 +2324,30 @@ public class IslandView {
         final int cw = Math.max(1, cl.width), ch = Math.max(1, cl.height);
         mHandleCardW = cw;
         mHandleCardH = ch;
-        // 卡片顶边屏幕 Y = 主窗口原点 + 卡片在窗口内 topMargin（主窗口全程不动）。
+        // 卡片顶边屏幕 Y = 主窗口原点 + 卡片在窗口内 topMargin。
         mHandleCardTopScreenY = mWindowParams.y + cl.topMargin;
         final int cardLeftScreen = mWindowParams.x + cl.leftMargin;
         final android.util.DisplayMetrics dm = mContext.getResources().getDisplayMetrics();
         final int screenW = dm.widthPixels, screenH = dm.heightPixels;
-        final int edge = dp(10);
-        mHandleTargetScaleX = Math.max(1f, (float) (screenW - 2 * edge) / cw);
-        // 触发点 = 屏幕 3/5 高度处（绝对坐标，与卡片高度无关）。
+        mHandleTargetScaleX = 1f; // 单图层：宽度不变，不横向放大
         final int triggerScreenY = Math.round(screenH * 3f / 5f);
         mHandleTriggerPull = Math.max(dp(40), triggerScreenY - mHandleDownRawY);
-        // 外框铺满终点 = 屏幕底（留 4dp）；至少不短于触发点，保证越过时已铺满。
         mHandleMaxPull = Math.max(mHandleTriggerPull,
-                screenH - dp(4) - (mHandleCardTopScreenY + ch));
-        // 外框基准 = 卡片在屏幕上的真实矩形（覆盖层是 0,0 全屏，屏幕坐标即覆盖层坐标）。
+                screenH - dp(4) - (int) mHandleCardTopScreenY - ch);
         mDropBaseLeft = cardLeftScreen;
         mDropBaseTop = (int) mHandleCardTopScreenY;
         mDropBaseW = cw;
         mDropBaseH = ch;
-        // 主岛窗口 x/leftMargin 一律不动；只在下拉期间挂全屏覆盖层画外框+白条。
-        mDropWindowParams = new WindowManager.LayoutParams(
-                screenW, screenH,
-                2038, // 比主岛(2039)低一级：外框在主岛下层，内容才能浮在上面渐淡
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT);
-        mDropWindowParams.gravity = Gravity.TOP | Gravity.LEFT;
-        mDropWindowParams.x = 0;
-        mDropWindowParams.y = 0;
-        try {
-            mWm.addView(mDropRoot, mDropWindowParams);
-            mDropWindowShown = true;
-        } catch (Throwable t) {
-            android.util.Log.w("AuraIsland", "add drop overlay failed", t);
-            mDropWindowShown = false;
-        }
+        // 记录原布局，供松手还原。
+        mHandleCardOrigTopMargin = cl.topMargin;
+        mHandleCardOrigHeight = cl.height;
+        mHandleCardOrigLeftMargin = cl.leftMargin;
+        mHandleWinOrigHeight = mWindowParams.height;
+        // 单图层：一次性把主窗口高度扩到屏幕底，容纳卡片向下长高。
+        // x/y 不动——卡片屏幕锚点由 leftMargin 补偿保持，避免左右平移。
+        final int needH = screenH - mWindowParams.y;
+        mWindowParams.height = Math.max(mHandleWinOrigHeight, needH);
+        try { mWm.updateViewLayout(mRoot, mWindowParams); } catch (Throwable ignored) { }
         mHandleWinBase = true;
         detachHandleToRoot();
     }
@@ -2327,14 +2365,20 @@ public class IslandView {
         final FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(
                 mHandleOrigW, mHandleOrigH);
         rlp.gravity = Gravity.TOP | Gravity.LEFT;
-        mDropRoot.addView(mHandle, rlp);
+        rlp.leftMargin = mHandleOrigLeft + (int) mHandleCardOrigLeftMargin;
+        rlp.topMargin = mHandleOrigTop + mHandleCardOrigTopMargin;
+        mRoot.addView(mHandle, rlp);
         mHandleDetached = true;
     }
 
     /** 松手后把白条还给卡片，恢复原布局位置。 */
     private void attachHandleBack() {
         if (mHandle == null || !mHandleDetached) return;
-        mDropRoot.removeView(mHandle);
+        // 单图层：白条挂在 mRoot（不是 mDropRoot）。按实际 parent 移除，
+        // 避免残留 parent 导致 mCard.addView 抛「child already has a parent」崩溃。
+        final android.view.ViewGroup parent = mHandle.getParent() instanceof android.view.ViewGroup
+                ? (android.view.ViewGroup) mHandle.getParent() : null;
+        if (parent != null) parent.removeView(mHandle);
         final LinearLayout.LayoutParams lp =
                 new LinearLayout.LayoutParams(mHandleOrigW, mHandleOrigH);
         lp.leftMargin = mHandleOrigLeft;
@@ -2344,34 +2388,49 @@ public class IslandView {
         mHandleDetached = false;
     }
 
-    /** 松手后移除下拉覆盖层、恢复卡片背景；主岛窗口全程没动，无需恢复。 */
+    /** 松手后还原卡片原始布局与主窗口高度（单图层）。 */
     private void restoreHandleWindow() {
         if (!mHandleWinBase) return;
         mHandleWinBase = false;
         attachHandleBack();
         if (mHandle != null) mHandle.setTranslationY(0f);
-        if (mDropFrame != null) mDropFrame.setVisibility(View.GONE);
-        if (mCard != null) mCard.setBackground(mDismissBg);
-        if (mDropWindowShown) {
-            try { mWm.removeView(mDropRoot); } catch (Throwable ignored) { }
-            mDropWindowShown = false;
+        if (mArt != null) mArt.setTranslationY(0f);
+        // 卡片还原到下拉前的尺寸/位置。
+        if (mCard != null) {
+            final LayoutParams cl = (LayoutParams) mCard.getLayoutParams();
+            cl.width = mHandleCardW;
+            cl.height = mHandleCardOrigHeight;
+            cl.topMargin = mHandleCardOrigTopMargin;
+            cl.leftMargin = (int) mHandleCardOrigLeftMargin;
+            mCard.setLayoutParams(cl);
+            mCard.invalidateOutline();
         }
-        android.util.Log.d("AuraIsland", "restoreWindow(drop-overlay) exp=" + mExpanded);
+        // 主窗口高度还原。
+        if (mWindowParams != null) {
+            mWindowParams.height = mHandleWinOrigHeight;
+            try { mWm.updateViewLayout(mRoot, mWindowParams); } catch (Throwable ignored) { }
+        }
+        android.util.Log.d("AuraIsland", "restoreWindow(single-layer) exp=" + mExpanded);
     }
 
     /**
-     * 白条跟手：白条已独立挂到 mRoot，直接用窗口坐标定位——不受卡片 scale/outline 裁切，
-     * 尺寸恒定。X 固定在卡片水平中心，Y = 初始白条屏幕 Y + 下拉距离 d（手指到哪到哪）。
+     * 白条定位（澎湃3 miniBar 规则）：贴外框底边、与底边间距恒定。
+     * bottom>=0 为外框底边屏幕 Y；<0 则退化用手指标高（手指到哪白条到哪）。
      */
-    private void applyHandleBarOffset(float d) {
+    private void applyHandleBarOffset(float d, float bottom) {
         if (mHandle == null || !mHandleDetached) return;
-        // 覆盖层=屏幕坐标：白条中心精确对齐手指当前屏幕 Y（手指到哪白条到哪）。
         final int centerX = mDropBaseLeft + mDropBaseW / 2;
-        final int topY = Math.round(mHandleDownRawY + d - mHandleOrigH / 2f);
+        final int gap = Math.max(0, mDropBaseH - mHandleScreenTop); // 原卡片底到白条的间距
+        final int topY = bottom >= 0f
+                ? Math.round(bottom - gap)
+                : Math.round(mHandleDownRawY + d - mHandleOrigH / 2f);
+        // 白条挂 mRoot（窗口原点 = mWindowParams.x/y），减去原点换成窗口内坐标。
+        final int winX = mWindowParams != null ? mWindowParams.x : 0;
+        final int winY = mWindowParams != null ? mWindowParams.y : 0;
         final FrameLayout.LayoutParams lp =
                 (FrameLayout.LayoutParams) mHandle.getLayoutParams();
-        lp.leftMargin = centerX - mHandleOrigW / 2;
-        lp.topMargin = topY;
+        lp.leftMargin = centerX - mHandleOrigW / 2 - winX;
+        lp.topMargin = topY - winY;
         lp.gravity = Gravity.TOP | Gravity.LEFT;
         mHandle.setLayoutParams(lp);
     }
@@ -2430,8 +2489,10 @@ public class IslandView {
         if (mHandleAnim != null) mHandleAnim.cancel();
         final float fromD = mHandleCurD;
         mHandleAnim = ValueAnimator.ofFloat(fromD, 0f);
-        mHandleAnim.setDuration(280);
-        mHandleAnim.setInterpolator(new OvershootInterpolator(0.9f));
+        mHandleAnim.setDuration(240);
+        // 去掉过冲：原 OvershootInterpolator 会让底边越过原位再拉回，
+        // 表现为「到原位置附近停顿一下才回位」。改无过冲的减速插值。
+        mHandleAnim.setInterpolator(new DecelerateInterpolator());
         mHandleAnim.addUpdateListener(a -> applyHandleDrag((float) a.getAnimatedValue()));
         mHandleAnim.addListener(new AnimatorListenerAdapter() {
             @Override public void onAnimationEnd(android.animation.Animator animation) {
@@ -2537,13 +2598,19 @@ public class IslandView {
         if (!FEATURE_EXPAND) {
             return; // 其他功能暂不开放
         }
-        if (mAnimating || mMode == 2 || mExpanded) {
+        if (mAnimating || mMode == 2) {
+            return;
+        }
+        // 澎湃3：展开态点卡片空白区域收起（封面仍由 mArt 自己处理跳 App）。
+        if (mExpanded) {
+            collapseAnimated();
             return;
         }
         // 「暂时收起」态只认左右滑恢复；点击该区域不响应（用户明确要求）。
         if (isDismissed()) {
             return;
         }
+        haptic(android.view.HapticFeedbackConstants.CLOCK_TICK);
         expandAnimated();
         scheduleAutoCollapse();
     }
@@ -3003,6 +3070,11 @@ public class IslandView {
     }
 
     private void attach(boolean animate) {
+        // 二次兜底：下拉提交后 hide→返回桌面→showMedia 重建时，若背景在
+        // 拖拽链路上被置 null 又没走到恢复，这里补回，避免透明岛。
+        if (mCard != null && mDismissBg != null && mCard.getBackground() == null) {
+            mCard.setBackground(mDismissBg);
+        }
         if (!mShown) {
             try {
                 if (animate) {
